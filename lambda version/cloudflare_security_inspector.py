@@ -7,7 +7,8 @@ import certifi
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
 import logging
-import tarfile
+import gzip
+from io import BytesIO
 import polars as pl
 import boto3
 from botocore.exceptions import ClientError, NoCredentialsError
@@ -37,11 +38,11 @@ if not API_TOKEN:
     raise ValueError("Failed to fetch CLOUDFLARE_API_TOKEN from SSM Parameter Store")
 
 SLACK_BOT_TOKEN = get_ssm_parameter('/management/slack/CLOUDFLARE_SLACK_BOT_TOKEN')
-SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID")
+SLACK_CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID", )
 HOURS_TO_QUERY = int(os.environ.get("HOURS_TO_QUERY", "24")) # Default to 24 hours
 ENABLE_SLACK = bool(SLACK_BOT_TOKEN and SLACK_CHANNEL_ID)
 BUCKET_NAME = os.environ.get("BUCKET_NAME", "cloudflare-security-report-inspector")
-AWS_DEFAULT_REGION = os.environ.get("AWS_DEFAULT_REGION", "eu-central-1")
+AWS_DEFAULT_REGION = os.environ.get("AWS_REGION", "eu-central-1")
 
 
 ssl_context = ssl.create_default_context(cafile=certifi.where())
@@ -84,17 +85,17 @@ query ListFirewallEvents($zoneTag: string!, $filter: FirewallEventsAdaptiveFilte
 """
 
 
-
+# TESTED
 def iso_format(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
-
+# TESTED
 def get_time_range(hours: int = 24) -> tuple[datetime, datetime]:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(hours=hours)
     return start_time, end_time
 
-
+# TESTED
 def fetch_zones() -> list[dict]:
     logger.info("Fetching all zones from Cloudflare account...")
     url = "https://api.cloudflare.com/client/v4/zones"
@@ -120,6 +121,7 @@ def fetch_zones() -> list[dict]:
 
 
 # Function to fetch custom firewall rules (DEPRECATED API)
+# TESTED
 def fetch_custom_firewall_rules(zone_id: str) -> dict:
     """
     Fetch custom firewall rules from the deprecated firewall rules endpoint.
@@ -202,6 +204,7 @@ def fetch_custom_firewall_rules(zone_id: str) -> dict:
 
 
 # Function to fetch rate limiting rules (DEPRECATED API)
+# TESTED
 def fetch_rate_limit_rules(zone_id: str) -> dict:
     """
     Fetch rate limiting rules from the deprecated rate limits endpoint.
@@ -282,6 +285,7 @@ def fetch_rate_limit_rules(zone_id: str) -> dict:
 
 
 # Function to fetch rulesets and their rules (CURRENT API)
+# TESTED
 def fetch_rulesets(zone_id: str) -> dict:
     """
     Fetch all rulesets and their rules from the Ruleset Engine.
@@ -416,6 +420,7 @@ def fetch_rulesets(zone_id: str) -> dict:
 
 
 # Function to fetch WAF packages and rules (DEPRECATED API)
+# Facing 403 Permission problem here 
 def fetch_waf_packages(zone_id: str) -> dict:
     """
     Fetch legacy WAF packages and their rules.
@@ -541,7 +546,7 @@ def fetch_waf_packages(zone_id: str) -> dict:
     return rule_mapping
 
 
-
+# TESTED
 def fetch_all_rules(zone_id: str, zone_name: str) -> dict:
     """
     Fetch all clouflare rules for a zone to map rule IDs to names.
@@ -583,7 +588,7 @@ def fetch_all_rules(zone_id: str, zone_name: str) -> dict:
     return rule_mapping
 
 
-
+# TESTED
 def fetch_firewall_events(zone_id: str, zone_name: str, start_time: datetime, end_time: datetime) -> list:
     """Fetch ALL firewall events for a zone using pagination."""
     logger.info(f"[+] Fetching events for zone: {zone_name} (ID: {zone_id})")
@@ -659,181 +664,77 @@ def fetch_firewall_events(zone_id: str, zone_name: str, start_time: datetime, en
     logger.info(f"[+] Total: {len(all_events)} blocked event(s) from {fetch_count} batch(es)")
     return all_events
 
-
-def save_to_json(all_events: list, filename: str = "firewall_events_all_zones.json") -> str:
-    filename = f"/tmp/firewall_events_all_zones_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-    with open(filename, "w") as f:
-        json.dump(all_events, f, indent=2)
-    
-    logger.info(f"[+] Events saved to '{filename}'")
-
-    return filename
-    
-
-
-def save_to_csv(all_events: list, filename: str = "firewall_events_all_zones.csv") -> str:
+# TESTED
+def stream_csv_to_s3(
+    all_events: list,
+    bucket_name: str,
+    aws_region: str = None,
+    presigned_url_expiration: int = 604800
+) -> tuple[bool, str, str, float, str]:
     """
-    Save events to CSV using Polars
+    Stream compressed CSV directly to S3 using in-memory buffers and multipart upload.
+    
+    This function:
+    - Converts events to Polars DataFrame
+    - Writes CSV to in-memory buffer
+    - Compresses with gzip in-memory
+    - Streams to S3 using multipart upload (no disk I/O)
+    - Generates presigned URL for download
     
     Args:
         all_events (list): List of event dictionaries
-        filename (str): Output CSV filename
-    """
-    try:
-        logger.info(f"Saving events to CSV...")
-        df = pl.DataFrame(all_events)
-        # df = df.select(sorted(df.columns))
-        
-        filename = f"/tmp/firewall_events_all_zones_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-
-        logger.info(f"Writing CSV file to '{filename}'...")
-        df.write_csv(filename, separator=",", quote_style="necessary")
-        
-        logger.info(f"[+] Successfully saved {len(df)} events to '{filename}'")
-        logger.info(f"    Columns: {len(df.columns)}, Rows: {len(df)}")
-        
-        return filename
-        
-    except Exception as e:
-        logger.error(f"Error saving events to CSV with Polars: {e}")
-        raise
-
-
-
-
-def save_to_compressed_archive(json_filename: str, csv_filename: str, base_filename: str = "firewall_events_all_zones") -> tuple[str, bool, float, float]:
-    """
-    Save events to a timestamped tar.gz archive containing both JSON and CSV files.
-    
-    This function:
-    - Creates timestamped JSON and CSV files
-    - Compresses both into a single .tar.gz archive
-    - Deletes the original JSON and CSV files after compression
-    
-    Args:
-        json_filename (str): Path to the JSON file to compress
-        csv_filename (str): Path to the CSV file to compress
-        base_filename (str): Base filename without extension (default: "firewall_events_all_zones")
+        bucket_name (str): Name of the S3 bucket
+        aws_region (str, optional): AWS region
+        presigned_url_expiration (int): Presigned URL expiration in seconds (default: 7 days)
     
     Returns:
-        tuple: (archive_filename: str, success: bool, original_size_mb: float, compressed_size_mb: float)
+        tuple: (success: bool, s3_url: str, presigned_url: str, file_size_mb: float, filename: str)
     """
     try:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        
-
-        archive_filename = f"/tmp/{base_filename}_{timestamp}.tar.gz"
+        filename = f"firewall_events_all_zones_{timestamp}.csv.gz"
         
         logger.info(f"\n{'='*60}")
-        logger.info("Creating timestamped compressed archive")
+        logger.info("Streaming compressed CSV to S3")
         logger.info(f"{'='*60}")
+        logger.info(f"Converting {len(all_events)} events to CSV...")
         
-        json_size = os.path.getsize(json_filename)
-        json_size_mb = json_size / (1024 * 1024)
-        logger.info(f"JSON file size: ({json_size_mb:.2f} MB)")
+    
+        df = pl.DataFrame(all_events)
         
-        csv_size = os.path.getsize(csv_filename)
+        csv_buffer = BytesIO()
+        df.write_csv(csv_buffer, separator=",", quote_style="necessary")
+        csv_buffer.seek(0)
+        csv_size = len(csv_buffer.getvalue())
         csv_size_mb = csv_size / (1024 * 1024)
-        logger.info(f"CSV file size: ({csv_size_mb:.2f} MB)")
-        
-        total_size = json_size + csv_size
-        total_size_mb = total_size / (1024 * 1024)
-        
-        with tarfile.open(archive_filename, "w:gz", compresslevel=9) as tar:
-            tar.add(json_filename, arcname=os.path.basename(json_filename))
-            tar.add(csv_filename, arcname=os.path.basename(csv_filename))
-        
-        archive_size = os.path.getsize(archive_filename)
-        archive_size_mb = archive_size / (1024 * 1024)
-        compression_ratio = (1 - archive_size / total_size) * 100 if total_size > 0 else 0
-        
-        logger.info(f"Created archive file size: ({archive_size_mb:.2f} MB)")
-        
-        logger.info(f"Cleaning up original files...")
-        os.remove(json_filename)
-        logger.info(f"Deleted {json_filename}")
-        os.remove(csv_filename)
-        logger.info(f"Deleted {csv_filename}")
-        
-        logger.info(f"Summary:")
-        logger.info(f"      Archive: {archive_filename}")
-        logger.info(f"      Original size: {total_size_mb:.2f} MB (JSON: {json_size_mb:.2f} MB + CSV: {csv_size_mb:.2f} MB)")
-        logger.info(f"      Compressed size: {archive_size_mb:.2f} MB")
-        logger.info(f"      Compression ratio: {compression_ratio:.1f}%")
-        logger.info(f"{'='*60}\n")
-        
-        logger.info(f"[+] Successfully created compressed archive: {archive_filename}")
-        
-        return archive_filename, True, total_size_mb, archive_size_mb
-        
-    except Exception as e:
-        logger.error(f"[-] Error creating compressed archive: {e}")
-        logger.error(f"[-] Traceback: {traceback.format_exc()}")
+        logger.info(f"CSV size: {csv_size_mb:.2f} MB")
         
 
-        for filename in [json_filename, csv_filename, archive_filename]:
-            if 'filename' in locals() and os.path.exists(filename):
-                try:
-                    os.remove(filename)
-                    logger.info(f"Cleaned up partial file: {filename}")
-                except:
-                    pass
-        
-        return "", False, 0.0, 0.0
-
-
-
-def upload_to_s3(archive_filename: str, bucket_name: str, s3_key: str = None, aws_region: str = None, presigned_url_expiration: int = 604800) -> tuple[bool, str, str, float]:
-    """
-    Upload the compressed archive file to an Amazon S3 bucket and generate a presigned URL.
-    
-    This function:
-    - Uploads the tar.gz archive to the specified S3 bucket
-    - Uses multipart upload for large files
-    - Provides progress tracking
-    - Generates a presigned URL for temporary access
-    - Handles AWS credentials from environment variables or IAM roles
-    
-    Args:
-        archive_filename (str): Path to the archive file to upload
-        bucket_name (str): Name of the S3 bucket
-        s3_key (str, optional): S3 object key (path within bucket). 
-                                If None, uses the archive filename
-        aws_region (str, optional): AWS region.
-                                    If None, uses AWS_DEFAULT_REGION env var
-        presigned_url_expiration (int): Expiration time for presigned URL in seconds.
-                                        Default is 604800 (7 days)
-    
-    Returns:
-        tuple: (success: bool, s3_url: str, presigned_url: str, file_size_mb: float)
-    """
-    if not os.path.exists(archive_filename):
-        logger.error(f"Archive file not found: {archive_filename}")
-        return False, None, None, 0
-    
-    try:
-        file_size = os.path.getsize(archive_filename)
-        file_size_mb = file_size / (1024 * 1024)
-        
-        if s3_key is None:
-            s3_key = os.path.basename(archive_filename)
-        
-        logger.info(f"\n{'='*60}")
-        logger.info("Uploading to Amazon S3")
-        logger.info(f"{'='*60}")
-        logger.info(f"File: {archive_filename}")
-        logger.info(f"Size: {file_size_mb:.2f} MB")
-        logger.info(f"Bucket: {bucket_name}")
-        logger.info(f"S3 Key: {s3_key}")
+        logger.info("Compressing CSV with gzip...")
+        compressed_buffer = BytesIO()
+        with gzip.GzipFile(fileobj=compressed_buffer, mode='wb', compresslevel=6) as gz:
+            gz.write(csv_buffer.getvalue())
         
 
+        compressed_data = compressed_buffer.getvalue()
+        compressed_size = len(compressed_data)
+        compressed_size_mb = compressed_size / (1024 * 1024)
+        compression_ratio = (1 - compressed_size / csv_size) * 100 if csv_size > 0 else 0
+        
+        logger.info(f"Compressed size: {compressed_size_mb:.2f} MB")
+        logger.info(f"Compression ratio: {compression_ratio:.1f}%")
+        
+
+        upload_buffer = BytesIO(compressed_data)
+        
+        # Set up S3 client
         s3_client_kwargs = {}
         if aws_region:
             s3_client_kwargs['region_name'] = aws_region
         
         s3_client = boto3.client('s3', **s3_client_kwargs)
         
-
+        # Get bucket region if not specified
         if not aws_region:
             try:
                 bucket_location = s3_client.get_bucket_location(Bucket=bucket_name)
@@ -841,55 +742,43 @@ def upload_to_s3(archive_filename: str, bucket_name: str, s3_key: str = None, aw
             except Exception:
                 aws_region = AWS_DEFAULT_REGION
         
+        logger.info(f"Uploading to S3...")
+        logger.info(f"Bucket: {bucket_name}")
         logger.info(f"Region: {aws_region}")
-        
-        logger.info("Starting upload...")
-        
-        class ProgressPercentage:
-            def __init__(self, filename):
-                self._filename = filename
-                self._size = float(os.path.getsize(filename))
-                self._seen_so_far = 0
-                self._last_percentage = 0
-            
-            def __call__(self, bytes_amount):
-                self._seen_so_far += bytes_amount
-                percentage = (self._seen_so_far / self._size) * 100
-                
-
-                if int(percentage / 10) > int(self._last_percentage / 10):
-                    logger.info(
-                        f"  Upload progress: {self._seen_so_far / (1024 * 1024):.2f} MB / "
-                        f"{self._size / (1024 * 1024):.2f} MB ({percentage:.1f}%)"
-                    )
-                self._last_percentage = percentage
+        logger.info(f"Key: {filename}")
         
 
-        s3_client.upload_file(
-            archive_filename,
+        s3_client.upload_fileobj(
+            upload_buffer,
             bucket_name,
-            s3_key,
-            Callback=ProgressPercentage(archive_filename),
+            filename,
             ExtraArgs={
                 'ContentType': 'application/gzip',
                 'Metadata': {
                     'uploaded-by': 'cloudflare-security-report-inspector-lambda-function',
-                    'upload-timestamp': datetime.now(timezone.utc).isoformat()
+                    'upload-timestamp': datetime.now(timezone.utc).isoformat(),
+                    'original-size-mb': f"{csv_size_mb:.2f}",
+                    'compressed-size-mb': f"{compressed_size_mb:.2f}",
+                    'compression-ratio': f"{compression_ratio:.1f}%",
+                    'event-count': str(len(all_events))
                 }
             }
         )
         
-
-        s3_url = f"s3://{bucket_name}/{s3_key}"
-        https_url = f"https://{bucket_name}.s3.{aws_region}.amazonaws.com/{s3_key}"
+        # Generate URLs
+        s3_url = f"s3://{bucket_name}/{filename}"
+        https_url = f"https://{bucket_name}.s3.{aws_region}.amazonaws.com/{filename}"
         
+        # Generate presigned URL
         logger.info("Generating presigned URL...")
         try:
+            # Generate presigned URL without response overrides to avoid signature issues
+            # The ContentType set during upload (application/x-gzip) will be used automatically
             presigned_url = s3_client.generate_presigned_url(
                 'get_object',
                 Params={
                     'Bucket': bucket_name,
-                    'Key': s3_key
+                    'Key': filename
                 },
                 ExpiresIn=presigned_url_expiration
             )
@@ -902,24 +791,28 @@ def upload_to_s3(archive_filename: str, bucket_name: str, s3_key: str = None, aw
             else:
                 expiration_str = f"{expiration_hours:.1f} hours"
             
-            logger.info(f"  Presigned URL generated (expires in {expiration_str})")
+            logger.info(f"Presigned URL generated (expires in {expiration_str})")
+            logger.info(f"Presigned URL: {presigned_url}")
         except Exception as e:
-            logger.warning(f"  Failed to generate presigned URL: {e}")
+            logger.warning(f"Failed to generate presigned URL: {e}")
+            logger.warning(f"Traceback: {traceback.format_exc()}")
             presigned_url = None
         
-        logger.info(f"\n[+] Successfully uploaded to S3!")
+        logger.info(f"\n[+] Successfully streamed to S3!")
         logger.info(f"    S3 URI: {s3_url}")
         logger.info(f"    HTTPS URL: {https_url}")
+        logger.info(f"    Original size: {csv_size_mb:.2f} MB")
+        logger.info(f"    Compressed size: {compressed_size_mb:.2f} MB")
+        logger.info(f"    Savings: {compression_ratio:.1f}%")
         if presigned_url:
             logger.info(f"    Presigned URL expires in: {expiration_str}")
-        logger.info(f"    Size: {file_size_mb:.2f} MB")
         logger.info(f"{'='*60}\n")
         
-        return True, s3_url, presigned_url, file_size_mb
+        return True, s3_url, presigned_url, compressed_size_mb, filename
         
     except NoCredentialsError:
         logger.error("\n[-] AWS credentials not found!")
-        return False, None, None, 0
+        return False, None, None, 0, None
         
     except ClientError as e:
         error_code = e.response['Error']['Code']
@@ -934,12 +827,12 @@ def upload_to_s3(archive_filename: str, bucket_name: str, s3_key: str = None, aw
         elif error_code == 'InvalidBucketName':
             logger.error(f"Invalid bucket name: '{bucket_name}'")
         
-        return False, None, None, 0
+        return False, None, None, 0, None
         
     except Exception as e:
-        logger.error(f"\n[-] Unexpected error uploading to S3: {e}")
+        logger.error(f"\n[-] Unexpected error streaming to S3: {e}")
         logger.error(f"[-] Traceback: {traceback.format_exc()}")
-        return False, None, None, 0
+        return False, None, None, 0, None
 
 
 # Function to send Slack notification with presigned URL
@@ -948,7 +841,7 @@ def send_slack_notification_with_report(
     start_time, 
     end_time, 
     presigned_url=None,
-    archive_filename=None,
+    filename=None,
     file_size_mb=0
 ):
     """
@@ -959,8 +852,8 @@ def send_slack_notification_with_report(
         start_time (datetime): Start time of the report period
         end_time (datetime): End time of the report period
         presigned_url (str, optional): Presigned S3 URL for downloading the report
-        archive_filename (str, optional): Name of the archive file
-        file_size_mb (float, optional): Size of the archive file in MB
+        filename (str, optional): Name of the compressed CSV file
+        file_size_mb (float, optional): Size of the compressed file in MB
     
     Returns:
         bool: True if notification was sent successfully, False otherwise
@@ -1053,12 +946,12 @@ def send_slack_notification_with_report(
         
         blocks.append({"type": "divider"})
         
-        if presigned_url and archive_filename:
+        if presigned_url and filename:
             blocks.append({
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"*📦 Full Report Archive:*\n• File: `{archive_filename}`\n• Size: {file_size_mb:.2f} MB\n• Format: tar.gz (JSON + CSV)"
+                    "text": f"*📦 Full Report:*\n• File: `{filename}`\n• Size: {file_size_mb:.2f} MB\n• Format: Compressed CSV (gzip)"
                 }
             })
             
@@ -1131,7 +1024,7 @@ def send_slack_notification_with_report(
         logger.error(f"[-] Traceback: {traceback.format_exc()}")
         return False
 
-
+# TESTED
 def create_summary_stats(all_events):
     """Create a dictionary of summary statistics."""
     if not all_events:
@@ -1371,39 +1264,30 @@ def clouflare_security_report_inspector(event, context):
         logger.info(f"[+] Total Events Collected: {len(all_events)}")
         logger.info(f"{'=' * 80}\n")
         
-        logger.info("Saving results...")
+        logger.info("Streaming results to S3...")
         
-        json_filename = save_to_json(all_events)
-        csv_filename = save_to_csv(all_events)
-        archive_filename, success_compressed_archive, _, _ = save_to_compressed_archive(json_filename, csv_filename, base_filename="firewall_events_all_zones")
+        success, s3_url, presigned_url, file_size_mb, filename = stream_csv_to_s3(
+            all_events=all_events,
+            bucket_name=BUCKET_NAME,
+            aws_region=AWS_DEFAULT_REGION
+        )
 
-        if success_compressed_archive and archive_filename:
-            success_upload_to_s3, s3_url, presigned_url, file_size_mb = upload_to_s3(
-                archive_filename, 
-                BUCKET_NAME, 
-                s3_key=None,
-                aws_region=AWS_DEFAULT_REGION
-            )
-        
-            if success_upload_to_s3:
-                logger.info(f"[+] Successfully uploaded to S3: {s3_url}")
-                
-                # Send Slack notification with presigned URL
-                if ENABLE_SLACK:
-                    send_slack_notification_with_report(
-                        all_events=all_events,
-                        start_time=start_time,
-                        end_time=end_time,
-                        presigned_url=presigned_url,
-                        archive_filename=archive_filename,
-                        file_size_mb=file_size_mb
-                    )
-                else:
-                    logger.info("Slack notifications disabled")
+        if success:
+            logger.info(f"[+] Successfully streamed to S3: {s3_url}")
+            
+            if ENABLE_SLACK:
+                send_slack_notification_with_report(
+                    all_events=all_events,
+                    start_time=start_time,
+                    end_time=end_time,
+                    presigned_url=presigned_url,
+                    filename=filename,
+                    file_size_mb=file_size_mb
+                )
             else:
-                logger.error(f"[-] Failed to upload to S3")
+                logger.info("Slack notifications disabled")
         else:
-            logger.error(f"[-] Failed to create compressed archive")
+            logger.error(f"[-] Failed to stream to S3")
         
     else:
         logger.info("\n[+] No blocked events found in the specified time range.")
