@@ -119,6 +119,21 @@ Run the inspector:
 python cloudflare_security_inspector.py
 ```
 
+### AWS Sam deploy:
+
+1- Make sure to create the needed SSM Secret before running the sam commands:
+```bash
+aws ssm put-parameter --name '/management/cloudflare/CLOUDFLARE_API_TOKEN' --value 'YOUR_TOKEN'  --type 'SecureString'  --region ${REGION}
+
+aws ssm put-parameter --name '/management/slack/CLOUDFLARE_SLACK_BOT_TOKEN' --value 'YOUR_TOKEN'  --type 'SecureString'  --region ${REGION}
+```
+2- Run the following commands:
+```bash
+sam validate
+sam build
+sam deploy
+```
+
 ### Example Output
 
 The tool will:

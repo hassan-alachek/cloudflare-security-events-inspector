@@ -1,0 +1,26 @@
+version = 0.1
+
+[default]
+[default.global.parameters]
+stack_name = "cloudflare-security-report-inspector-sandbox"
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+lint = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+resolve_s3 = true
+region = "eu-central-1"
+parameter_overrides = "Environment=\"sandbox\" CloudFlareS3BucketName=\"cloudflare-security-report-inspector-sandbox\" CloudflareSecurityReportSlackChannelId=\"PUTIDHERE\" HoursToQuery=\"24\" EnableSchedule=\"true\" ScheduleCronExpression=\"cron(0 10 * * ? *)\" LambdaMemorySize=\"3008\" LambdaTimeout=\"900\""
+s3_prefix = "cloudflare-security-report-inspector-sandbox"
+disable_rollback = true
+image_repositories = []
+
+[default.sync.parameters]
+watch = true
+
