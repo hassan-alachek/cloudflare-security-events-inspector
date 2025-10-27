@@ -1,0 +1,256 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Cloudflare Security Report Inspector
+  
+  This template deploys a Lambda function that fetches and analyzes Cloudflare security events,
+  generates comprehensive reports, and stores them in S3 with Slack notifications.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: sandbox
+    Description: Environment name (sandbox, dev, staging, prod)
+    AllowedValues:
+      - sandbox
+      - dev
+      - staging
+      - prod
+  
+  CloudFlareS3BucketName:
+    Type: String
+    Default: cloudflare-security-report-inspector-sandbox
+    Description: S3 bucket name for storing Cloudflare security reports
+  
+  CloudflareSecurityReportSlackChannelId:
+    Type: String
+    Description: Slack Channel ID for Cloudflare security reports (leave empty to disable Slack)
+    Default: ""
+  
+  HoursToQuery:
+    Type: Number
+    Default: 24
+    Description: Number of hours to query for security events (24 = last 24 hours)
+    MinValue: 1
+    MaxValue: 168
+  
+  EnableSchedule:
+    Type: String
+    Default: "false"
+    Description: Enable daily scheduled execution (true/false)
+    AllowedValues:
+      - "true"
+      - "false"
+  
+  ScheduleCronExpression:
+    Type: String
+    Default: "cron(0 10 * * ? *)"
+    Description: Cron expression for scheduled execution (default is 10:00 AM UTC daily)
+  
+  LambdaMemorySize:
+    Type: Number
+    Default: 3008
+    Description: Lambda memory size in MB (recommended 3008 MB for large datasets)
+    AllowedValues:
+      - 1024
+      - 1536
+      - 2048
+      - 3008
+      - 4096
+      - 5120
+      - 6144
+      - 7168
+      - 8192
+      - 9216
+      - 10240
+  
+  LambdaTimeout:
+    Type: Number
+    Default: 900
+    Description: Lambda timeout in seconds (max 900 = 15 minutes)
+    MinValue: 60
+    MaxValue: 900
+
+Conditions:
+  EnableScheduleCondition: !Equals [!Ref EnableSchedule, "true"]
+  EnableSlackCondition: !Not [!Equals [!Ref CloudflareSecurityReportSlackChannelId, ""]]
+
+Resources:
+  # S3 Bucket for storing Cloudflare security reports
+  CloudflareReportsBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Ref CloudFlareS3BucketName
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldReports
+            Status: Enabled
+            ExpirationInDays: 90
+            NoncurrentVersionExpirationInDays: 30
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Purpose
+          Value: CloudflareSe curityReports
+
+  # Lambda Function
+  CloudflareSecurityReportInspector:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub 'clouflare-security-report-inspector-${Environment}'
+      Description: Fetch and analyze Cloudflare security events and generate reports
+      PackageType: Zip
+      Runtime: python3.13
+      Handler: clouflare_security_report_inspector.clouflare_security_report_inspector
+      CodeUri: ./
+      Timeout: !Ref LambdaTimeout
+      MemorySize: !Ref LambdaMemorySize
+      EphemeralStorage:
+        Size: 512
+      LoggingConfig:
+        LogFormat: JSON
+        LogGroup: !Ref CloudflareReportInspectorLogGroup
+      Architectures:
+        - x86_64
+      Environment:
+        Variables:
+          HOURS_TO_QUERY: !Ref HoursToQuery
+          SLACK_CHANNEL_ID: !Ref CloudflareSecurityReportSlackChannelId
+          BUCKET_NAME: !Ref CloudFlareS3BucketName
+          ENVIRONMENT: !Ref Environment
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref CloudFlareS3BucketName
+        - SSMParameterReadPolicy:
+            ParameterName: "management/cloudflare/CLOUDFLARE_API_TOKEN"
+        - !If
+          - EnableSlackCondition
+          - SSMParameterReadPolicy:
+              ParameterName: "management/slack/CLOUDFLARE_SLACK_BOT_TOKEN"
+          - !Ref AWS::NoValue
+        - Statement:
+            - Sid: CloudWatchLogsAccess
+              Effect: Allow
+              Action:
+                - logs:CreateLogGroup
+                - logs:CreateLogStream
+                - logs:PutLogEvents
+              Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${Environment}/*'
+      Tags:
+        Environment: !Ref Environment
+        Purpose: CloudflareSecurityReporting
+
+  # CloudWatch Log Group
+  CloudflareReportInspectorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${Environment}/clouflare-security-report-inspector'
+      RetentionInDays: 30
+
+  # EventBridge Schedule (conditionally created)
+  CloudflareSecurityReportSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: EnableScheduleCondition
+    Properties:
+      Name: !Sub 'CloudflareSecurityReport-${Environment}-Schedule'
+      Description: !Sub 'Scheduled execution for Cloudflare security report (${Environment})'
+      ScheduleExpression: !Ref ScheduleCronExpression
+      State: ENABLED
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt CloudflareSecurityReportInspector.Arn
+        RoleArn: !GetAtt EventBridgeSchedulerRole.Arn
+  
+  # IAM Role for EventBridge Scheduler to invoke Lambda
+  EventBridgeSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: EnableScheduleCondition
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt CloudflareSecurityReportInspector.Arn
+
+  # Lambda Function URL (for manual testing)
+  CloudflareReportInspectorFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      AuthType: AWS_IAM
+      TargetFunctionArn: !GetAtt CloudflareSecurityReportInspector.Arn
+
+  # Permission for Function URL
+  CloudflareReportInspectorFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref CloudflareSecurityReportInspector
+      Principal: !Ref AWS::AccountId
+      Action: lambda:InvokeFunctionUrl
+      FunctionUrlAuthType: AWS_IAM
+
+Outputs:
+  CloudflareSecurityReportInspectorFunctionArn:
+    Description: ARN of the Cloudflare Security Report Inspector Lambda function
+    Value: !GetAtt CloudflareSecurityReportInspector.Arn
+    Export:
+      Name: !Sub '${Environment}-CloudflareSecurityReportInspectorFunctionArn'
+  
+  CloudflareSecurityReportInspectorFunctionName:
+    Description: Name of the Cloudflare Security Report Inspector Lambda function
+    Value: !Ref CloudflareSecurityReportInspector
+    Export:
+      Name: !Sub '${Environment}-CloudflareSecurityReportInspectorFunctionName'
+  
+  CloudflareReportsBucketName:
+    Description: Name of the S3 bucket storing Cloudflare security reports
+    Value: !Ref CloudflareReportsBucket
+    Export:
+      Name: !Sub '${Environment}-CloudflareReportsBucketName'
+  
+  CloudflareReportsBucketArn:
+    Description: ARN of the S3 bucket storing Cloudflare security reports
+    Value: !GetAtt CloudflareReportsBucket.Arn
+    Export:
+      Name: !Sub '${Environment}-CloudflareReportsBucketArn'
+  
+  CloudflareReportInspectorLogGroupName:
+    Description: CloudWatch Log Group name for the Lambda function
+    Value: !Ref CloudflareReportInspectorLogGroup
+    Export:
+      Name: !Sub '${Environment}-CloudflareReportInspectorLogGroupName'
+  
+  CloudflareReportInspectorFunctionUrl:
+    Description: Function URL for manual invocation (requires AWS IAM authentication)
+    Value: !GetAtt CloudflareReportInspectorFunctionUrl.FunctionUrl
+    Export:
+      Name: !Sub '${Environment}-CloudflareReportInspectorFunctionUrl'
+  
+  RequiredSSMParameters:
+    Description: Required SSM parameters that must be created before deployment
+    Value: !Sub |
+      1. /management/cloudflare/CLOUDFLARE_API_TOKEN (SecureString) - Your Cloudflare API token
+      2. /management/slack/CLOUDFLARE_SLACK_BOT_TOKEN (SecureString) - Slack bot token (optional if Slack disabled)
+
